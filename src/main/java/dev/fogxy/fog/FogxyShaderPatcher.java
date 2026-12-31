@@ -10,11 +10,8 @@ public final class FogxyShaderPatcher {
     private static final String MODERN_MARKER = "uniform vec4 endParams;";
     private static final String MODERN_VEC3_MARKER = "uniform vec3 endParams;";
     // After the alpha discard so Fogxy runs even when voxy's own fog block is compiled out.
-    private static final String MODERN_FOG_GUARD_ANCHOR =
-            "    colour = texture(colourTex, UV.xy);\n"
-                    + "    if (colour.a == 0.0) {\n"
-                    + "        discard;\n"
-                    + "    }\n";
+    private static final String MODERN_COLOUR_READ = "colour = texture(colourTex, UV.xy);";
+    private static final String MODERN_ALPHA_GUARD = "if (colour.a == 0.0) {";
 
     private static final String DISCARD_ANCHOR = "if (depth == 0.0f || depth == 1.0f) {";
     private static final String DISCARD_ANCHOR_NO_F = "if (depth == 0.0f || depth == 1.0) {";
@@ -103,10 +100,36 @@ public final class FogxyShaderPatcher {
         }
         if ((source.contains(MODERN_MARKER) || source.contains(MODERN_VEC3_MARKER))
                 && source.contains(MODERN_UNIFORM_ANCHOR)
-                && source.contains(MODERN_FOG_GUARD_ANCHOR)) {
+                && modernGuardEnd(source) >= 0) {
             return patchModern(source);
         }
         return null;
+    }
+
+    /**
+     * Finds the byte just past the alpha discard guard. Roxy 0.5 rewrites that block without indent
+     * and appends a colour un-premultiply line, so the insert point has to follow that line too or
+     * Fogxy would mix fog into premultiplied colour before Roxy restores it.
+     */
+    private static int modernGuardEnd(String source) {
+        int read = source.indexOf(MODERN_COLOUR_READ);
+        int guard = read < 0 ? -1 : source.indexOf(MODERN_ALPHA_GUARD, read);
+        int discard = guard < 0 ? -1 : source.indexOf("discard;", guard);
+        int close = discard < 0 ? -1 : source.indexOf('}', discard);
+        if (close < 0) {
+            return -1;
+        }
+        int end = source.indexOf('\n', close);
+        end = end < 0 ? source.length() : end + 1;
+        int next = end;
+        while (next < source.length() && (source.charAt(next) == ' ' || source.charAt(next) == '\t')) {
+            next++;
+        }
+        if (source.startsWith("if (roxyTerrainFogActive", next)) {
+            int lineEnd = source.indexOf('\n', next);
+            end = lineEnd < 0 ? source.length() : lineEnd + 1;
+        }
+        return end;
     }
 
     private static String patchLegacy(String source) {
@@ -123,7 +146,10 @@ public final class FogxyShaderPatcher {
     private static String patchModern(String source) {
         boolean hasDepthUtils = source.contains("NDC2SCREEN_DEPTH");
         String patched = source.replace(MODERN_UNIFORM_ANCHOR, MODERN_UNIFORM_ANCHOR + MODERN_UNIFORMS);
-        patched = patched.replace(MODERN_FOG_GUARD_ANCHOR, MODERN_FOG_GUARD_ANCHOR + modernStandaloneFog());
+        int guardEnd = modernGuardEnd(patched);
+        if (guardEnd >= 0) {
+            patched = patched.substring(0, guardEnd) + modernStandaloneFog() + patched.substring(guardEnd);
+        }
         if (patched.contains(MODERN_HOST_MIX)) {
             patched = patched.replace(MODERN_HOST_MIX, "if (fogxyDebugGradient < 0.5) "
                     + MODERN_HOST_MIX.replace("fogColour.rgb",
