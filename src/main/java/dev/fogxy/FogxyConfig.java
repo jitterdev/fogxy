@@ -21,6 +21,7 @@ public final class FogxyConfig {
     public static FogxyConfig CONFIG = new FogxyConfig();
 
     public boolean enabled = true;
+    public boolean improvedFog = true;
     public float fogStart = 0.5f;
     public float fogEnd = 1.0f;
     public int smooth = 16;

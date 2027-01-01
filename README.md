@@ -1,6 +1,6 @@
 ![Fogxy banner](assets/banner.png?v=eb25546)
 
-Fogxy is a mod that aims to provide world-wrapped fog for the voxy LOD mod. Instead of cylindrical fog around the camera, fog will hug the boundary of the world and cover any holes.
+Fogxy is a mod that aims to provide world-wrapped fog for the voxy LOD mod. Instead of cylindrical fog around the camera, fog will hug the boundary of the world, bridge C-shaped bays, and cover any holes.
 
 ## Compatibility
 
@@ -27,6 +27,7 @@ All jars (when ran on NeoForge) have a required dependency on Sinytra Connector.
 | Option          | Default | Meaning                                                                                                                                                                                            |
 |-----------------|---------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `enabled`       | `true`  | Constrain fog to the terrain edge.                                                                                                                                                                 |
+| `improvedFog`   | `true`  | Functionally a backport of Minecraft 26.4's Improved Fog.  Blend edge fog into the actual sky behind each pixel near the terrain edge. Hole-mask and gap fill fog keeps visible sky-gradient color.                     |
 | `fog_start`     | `0.5`   | Where the fog starts fading in on the way to the terrain border, as a percentage.                                                                                                                  |
 | `fog_end`       | `1.0`   | Where the fog reaches full. `1.0` is the border itself.                                                                                                                                            |
 | `smooth`        | `16`    | Rays the per-direction distance is averaged over.                                                                                                                                                  |
@@ -34,7 +35,7 @@ All jars (when ran on NeoForge) have a required dependency on Sinytra Connector.
 | `holeReach`     | `64`    | How far the fog block reaches past a coarse patch, in blocks.                                                                                                                                      |
 | `holeFade`      | `128`   | How far the fog block fades out past the reach, in blocks.                                                                                                                                         |
 | `levels`        | `2`     | How many of voxy's finest LOD levels count as detailed terrain.                                                                                                                                    |
-| `holeFill`      | `true`  | Paint solid fog across inner holes where voxy draws no geometry at all, instead of leaving a see-through patch of sky.                                                                             |
+| `holeFill`      | `true`  | Paint fog across inland holes and bridged C-shaped gaps where voxy draws no geometry, instead of leaving a see-through patch of sky.                                                              |
 | `fillTop`       | `96`    | World height the hole fill mass reaches. Set it near the height of the terrain around the holes; higher fills more sky above a hole seen across it, lower can leave a sliver at the top of a hole. |
 | `skyFog`        | `false` | Color the fog in each direction from the sky's sunrise and sunset gradient, instead of the single camera-based color vanilla picks, so wide views blend into the sky at dawn and dusk.             |
 | `debugGradient` | `false` |                                                                                                                                                                                                    |

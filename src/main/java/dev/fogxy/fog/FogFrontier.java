@@ -16,9 +16,12 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongConsumer;
 
 // Publishes the masks the shaders sample: the loop, the frontier and the hole volume.
@@ -27,8 +30,11 @@ public final class FogFrontier {
     private static final int RAYS = 512;
     private static final int LOOP_TEXTURE_UNIT = 4;
     private static final int HOLE_TEXTURE_UNIT = 5;
+    private static final int SKY_TEXTURE_UNIT = 6;
+    private static final int PREVIOUS_HOLE_TEXTURE_UNIT = 7;
 
     private static final long MASK_INTERVAL_MS = 1000L;
+    private static final long MASK_TWEEN_MS = 800L;
     private static final long TIME_BUDGET_NS = 200_000_000L;
     private static final long BUDGET_CHECK_MASK = 0x3FFL;
     private static final double RAY_EPSILON_SQ = 1.0;
@@ -41,6 +47,8 @@ public final class FogFrontier {
     });
 
     private static final AtomicBoolean BUSY = new AtomicBoolean();
+    private static final AtomicLong GENERATION = new AtomicLong();
+    private static final Map<Integer, Uniforms> UNIFORM_CACHE = new HashMap<>();
     private static volatile long lastBuildMs;
     private static Field storageField;
 
@@ -56,7 +64,20 @@ public final class FogFrontier {
     private static int loopTextureId = -1;
     private static FloatBuffer loopBuffer;
     private static int holeTextureId = -1;
+    private static int previousHoleTextureId = -1;
     private static ByteBuffer holeBuffer;
+    private static Holes previousHoles;
+    private static long tweenStartMs;
+    private static float tween = 1.0f;
+    private static boolean dirtyPreviousHoles;
+    private static int skyTextureId = -1;
+    private static int skyFbo = -1;
+    private static int skyDrawFbo = -1;
+    private static int skyWidth;
+    private static int skyHeight;
+    private static int skyScreenWidth;
+    private static int skyScreenHeight;
+    private static boolean skyReady;
     private static int BINDS;
     private static int BUILDS;
 
@@ -64,9 +85,28 @@ public final class FogFrontier {
     }
 
     public static void tick() {
+        skyReady = false;
+        long now = System.currentTimeMillis();
+        if (previousHoles != null && tween < 1.0f) {
+            tween = Math.min(1.0f, (now - tweenStartMs) / (float) MASK_TWEEN_MS);
+            if (tween >= 1.0f) {
+                previousHoles = null;
+            }
+        }
         Mask fresh = pending;
         if (fresh != null) {
             pending = null;
+            if (mask != null) {
+                previousHoles = previousHoles != null && tween < 1.0f
+                        ? blendHoles(mask, previousHoles, tween)
+                        : new Holes(mask.holeMask, mask.grid, mask.originX, mask.originZ);
+                tweenStartMs = now;
+                tween = 0.0f;
+                dirtyPreviousHoles = true;
+            } else {
+                previousHoles = null;
+                tween = 1.0f;
+            }
             mask = fresh;
             frontier = null;
             holeFrontier = null;
@@ -115,11 +155,12 @@ public final class FogFrontier {
         double vanillaDistance = Minecraft.getInstance().options.getEffectiveRenderDistance() * 16.0;
         // Snapshot on the render thread: voxy mutates its node map on its own worker.
         long[] drawn = VoxyCompat.snapshotDrawnSections();
+        long generation = GENERATION.get();
 
         WORKER.execute(() -> {
             try {
                 Mask result = build(engine, cameraX, cameraZ, radius, vanillaDistance, drawn);
-                if (result != null) {
+                if (result != null && GENERATION.get() == generation) {
                     pending = result;
                 }
             } catch (Throwable ignored) {
@@ -129,16 +170,188 @@ public final class FogFrontier {
         });
     }
 
+    private static boolean improvedFogNeeded() {
+        if (!FogxyConfig.CONFIG.enabled || !FogxyConfig.CONFIG.improvedFog) {
+            return false;
+        }
+        if (mask == null || frontier == null || holeFrontier == null
+                || !VoxyCompat.isRenderingEnabled() || VoxyCompat.fogIntensity() <= 0.0f) {
+            return false;
+        }
+        Camera camera = Minecraft.getInstance().gameRenderer.getMainCamera();
+        return camera != null && camera.isInitialized();
+    }
+
+    // Copies a half-resolution sky pass out of the main target so fog can resolve to the sky behind it.
+    public static void captureSky() {
+        skyReady = false;
+        if (!improvedFogNeeded()) {
+            return;
+        }
+        //? if >=26.2 {
+        /*com.mojang.blaze3d.pipeline.RenderTarget target = Minecraft.getInstance().gameRenderer.mainRenderTarget();
+        *///?} else {
+        com.mojang.blaze3d.pipeline.RenderTarget target = Minecraft.getInstance().getMainRenderTarget();
+        //?}
+        if (target == null) {
+            return;
+        }
+        int screenWidth = target.width;
+        int screenHeight = target.height;
+        if (screenWidth <= 0 || screenHeight <= 0) {
+            return;
+        }
+        int width = Math.max(1, (screenWidth + 1) / 2);
+        int height = Math.max(1, (screenHeight + 1) / 2);
+        int colorTexture = mainColorTexture(target);
+        if (colorTexture <= 0) {
+            return;
+        }
+
+        int previousActive = GL11.glGetInteger(GL13.GL_ACTIVE_TEXTURE);
+        int previousReadFramebuffer = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
+        int previousDrawFramebuffer = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
+        if (skyTextureId == -1) {
+            skyTextureId = GL11.glGenTextures();
+        }
+        if (skyWidth != width || skyHeight != height) {
+            GL13.glActiveTexture(GL13.GL_TEXTURE0 + SKY_TEXTURE_UNIT);
+            int previousSkyTexture = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, skyTextureId);
+            GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL30.GL_RGBA8, width, height, 0,
+                    GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, (ByteBuffer) null);
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_LINEAR);
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
+            GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, previousSkyTexture);
+            GL13.glActiveTexture(previousActive);
+            skyWidth = width;
+            skyHeight = height;
+        }
+        skyScreenWidth = screenWidth;
+        skyScreenHeight = screenHeight;
+
+        if (skyFbo == -1) {
+            skyFbo = GL30.glGenFramebuffers();
+        }
+        if (skyDrawFbo == -1) {
+            skyDrawFbo = GL30.glGenFramebuffers();
+        }
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, skyFbo);
+        GL30.glFramebufferTexture2D(GL30.GL_READ_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, colorTexture, 0);
+        GL11.glReadBuffer(GL30.GL_COLOR_ATTACHMENT0);
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, skyDrawFbo);
+        GL30.glFramebufferTexture2D(GL30.GL_DRAW_FRAMEBUFFER, GL30.GL_COLOR_ATTACHMENT0, GL11.GL_TEXTURE_2D, skyTextureId, 0);
+        GL11.glDrawBuffer(GL30.GL_COLOR_ATTACHMENT0);
+        if (GL30.glCheckFramebufferStatus(GL30.GL_READ_FRAMEBUFFER) == GL30.GL_FRAMEBUFFER_COMPLETE
+                && GL30.glCheckFramebufferStatus(GL30.GL_DRAW_FRAMEBUFFER) == GL30.GL_FRAMEBUFFER_COMPLETE) {
+            boolean scissor = GL11.glIsEnabled(GL11.GL_SCISSOR_TEST);
+            if (scissor) {
+                GL11.glDisable(GL11.GL_SCISSOR_TEST);
+            }
+            GL30.glBlitFramebuffer(0, 0, screenWidth, screenHeight, 0, 0, width, height,
+                    GL11.GL_COLOR_BUFFER_BIT, GL11.GL_LINEAR);
+            if (scissor) {
+                GL11.glEnable(GL11.GL_SCISSOR_TEST);
+            }
+            skyReady = true;
+        }
+        GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, previousReadFramebuffer);
+        GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, previousDrawFramebuffer);
+    }
+
+    //? if >=1.21.8 {
+    /*public static void addSkyCapturePass(com.mojang.blaze3d.framegraph.FrameGraphBuilder frame) {
+        com.mojang.blaze3d.framegraph.FramePass pass = frame.addPass("fogxy_sky_capture");
+        pass.disableCulling();
+        pass.executes(FogFrontier::captureSky);
+    }
+
+    *///?}
+    private static int mainColorTexture(com.mojang.blaze3d.pipeline.RenderTarget target) {
+        //? if >=1.21.8 {
+        /*if (target.getColorTexture() instanceof com.mojang.blaze3d.opengl.GlTexture texture) {
+            return texture.glId();
+        }
+        return -1;
+        *///?} else {
+        return target.getColorTextureId();
+        //?}
+    }
+
+    public static void reset() {
+        GENERATION.incrementAndGet();
+        pending = null;
+        mask = null;
+        frontier = null;
+        holeFrontier = null;
+        frontierX = 0.0;
+        frontierZ = 0.0;
+        previousHoles = null;
+        tweenStartMs = 0L;
+        tween = 1.0f;
+        dirtyLoop = false;
+        dirtyHoles = false;
+        dirtyPreviousHoles = false;
+        skyReady = false;
+        skyWidth = 0;
+        skyHeight = 0;
+        skyScreenWidth = 0;
+        skyScreenHeight = 0;
+        lastBuildMs = 0L;
+        BINDS = 0;
+        BUILDS = 0;
+        UNIFORM_CACHE.clear();
+        if (loopTextureId != -1) {
+            GL11.glDeleteTextures(loopTextureId);
+            loopTextureId = -1;
+        }
+        if (holeTextureId != -1) {
+            GL11.glDeleteTextures(holeTextureId);
+            holeTextureId = -1;
+        }
+        if (previousHoleTextureId != -1) {
+            GL11.glDeleteTextures(previousHoleTextureId);
+            previousHoleTextureId = -1;
+        }
+        if (skyTextureId != -1) {
+            GL11.glDeleteTextures(skyTextureId);
+            skyTextureId = -1;
+        }
+        if (skyFbo != -1) {
+            GL30.glDeleteFramebuffers(skyFbo);
+            skyFbo = -1;
+        }
+        if (skyDrawFbo != -1) {
+            GL30.glDeleteFramebuffers(skyDrawFbo);
+            skyDrawFbo = -1;
+        }
+        if (loopBuffer != null) {
+            MemoryUtil.memFree(loopBuffer);
+            loopBuffer = null;
+        }
+        if (holeBuffer != null) {
+            MemoryUtil.memFree(holeBuffer);
+            holeBuffer = null;
+        }
+    }
+
     public static void bind() {
         int program = GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM);
         if (program == 0) {
             return;
         }
-        int fieldLocation = GL20.glGetUniformLocation(program, "fogxyFrontier");
+        Uniforms uniforms = UNIFORM_CACHE.get(program);
+        if (uniforms == null) {
+            uniforms = new Uniforms(program);
+            UNIFORM_CACHE.put(program, uniforms);
+        }
+        int fieldLocation = uniforms.frontier;
         if (fieldLocation == -1) {
             return;
         }
-        int fogColorLocation = GL20.glGetUniformLocation(program, "fogxyFogColor");
+        int fogColorLocation = uniforms.fogColor;
 
         boolean active = FogxyConfig.CONFIG.enabled && frontier != null && holeFrontier != null && mask != null
                 && VoxyCompat.isRenderingEnabled() && VoxyCompat.fogIntensity() > 0.0f;
@@ -154,9 +367,26 @@ public final class FogFrontier {
             dev.fogxy.Fogxy.LOGGER.info("fogxy patch edge=[{}, {}, {}]",
                     minOf(holeFrontier), avgOf(holeFrontier), maxOf(holeFrontier));
         }
-        int activeLocation = GL20.glGetUniformLocation(program, "fogxyActive");
+        int activeLocation = uniforms.active;
         if (activeLocation != -1) {
             GL20.glUniform1f(activeLocation, active ? 1.0f : 0.0f);
+        }
+        boolean improved = active && FogxyConfig.CONFIG.improvedFog && skyReady && skyTextureId != -1;
+        int improvedLocation = uniforms.improved;
+        if (improvedLocation != -1) {
+            GL20.glUniform1f(improvedLocation, improved ? 1.0f : 0.0f);
+        }
+        int skyLocation = uniforms.skyTex;
+        if (skyLocation != -1) {
+            GL20.glUniform1i(skyLocation, SKY_TEXTURE_UNIT);
+        }
+        int skyScaleLocation = uniforms.skyScale;
+        if (skyScaleLocation != -1) {
+            if (skyScreenWidth > 0 && skyScreenHeight > 0) {
+                GL20.glUniform2f(skyScaleLocation, 1.0f / skyScreenWidth, 1.0f / skyScreenHeight);
+            } else {
+                GL20.glUniform2f(skyScaleLocation, 0.0f, 0.0f);
+            }
         }
         if (!active) {
             return;
@@ -168,6 +398,10 @@ public final class FogFrontier {
         if (holeTextureId == -1) {
             holeTextureId = GL11.glGenTextures();
         }
+        if (previousHoleTextureId == -1) {
+            previousHoleTextureId = GL11.glGenTextures();
+        }
+        boolean tweening = previousHoles != null && tween < 1.0f;
 
         // Bind our own unit first; Sodium leaves the block atlas on unit 0.
         GlStateManager._activeTexture(GL13.GL_TEXTURE0 + LOOP_TEXTURE_UNIT);
@@ -187,52 +421,85 @@ public final class FogFrontier {
             uploadHoles();
             dirtyHoles = false;
         }
+
+        GlStateManager._activeTexture(GL13.GL_TEXTURE0 + PREVIOUS_HOLE_TEXTURE_UNIT);
+        GlStateManager._bindTexture(tweening ? previousHoleTextureId : holeTextureId);
+        GL33.glBindSampler(PREVIOUS_HOLE_TEXTURE_UNIT, 0);
+        if (tweening && dirtyPreviousHoles) {
+            uploadHoles(previousHoleTextureId, previousHoles.data, previousHoles.grid);
+            dirtyPreviousHoles = false;
+        }
+
+        if (skyTextureId != -1) {
+            GlStateManager._activeTexture(GL13.GL_TEXTURE0 + SKY_TEXTURE_UNIT);
+            GlStateManager._bindTexture(skyTextureId);
+            GL33.glBindSampler(SKY_TEXTURE_UNIT, 0);
+        }
         GlStateManager._activeTexture(GL13.GL_TEXTURE0);
 
-        int holeFieldLocation = GL20.glGetUniformLocation(program, "fogxyHoleMask");
+        int holeFieldLocation = uniforms.holeMask;
         if (holeFieldLocation != -1) {
             GL20.glUniform1i(holeFieldLocation, HOLE_TEXTURE_UNIT);
         }
-        int originLocation = GL20.glGetUniformLocation(program, "fogxyHoleOrigin");
+        int previousHoleLocation = uniforms.prevHoleMask;
+        if (previousHoleLocation != -1) {
+            GL20.glUniform1i(previousHoleLocation, PREVIOUS_HOLE_TEXTURE_UNIT);
+        }
+        int originLocation = uniforms.holeOrigin;
         if (originLocation != -1) {
             GL20.glUniform2f(originLocation, (float) mask.originX, (float) mask.originZ);
         }
-        int spanLocation = GL20.glGetUniformLocation(program, "fogxyHoleSpan");
+        int spanLocation = uniforms.holeSpan;
         if (spanLocation != -1) {
             GL20.glUniform1f(spanLocation, (float) (mask.grid * CELL));
         }
+        int previousOriginLocation = uniforms.prevHoleOrigin;
+        if (previousOriginLocation != -1) {
+            double originX = tweening ? previousHoles.originX : mask.originX;
+            double originZ = tweening ? previousHoles.originZ : mask.originZ;
+            GL20.glUniform2f(previousOriginLocation, (float) originX, (float) originZ);
+        }
+        int previousSpanLocation = uniforms.prevHoleSpan;
+        if (previousSpanLocation != -1) {
+            int grid = tweening ? previousHoles.grid : mask.grid;
+            GL20.glUniform1f(previousSpanLocation, (float) (grid * CELL));
+        }
+        int tweenLocation = uniforms.tween;
+        if (tweenLocation != -1) {
+            GL20.glUniform1f(tweenLocation, tweening ? tween : 1.0f);
+        }
         Camera camera = Minecraft.getInstance().gameRenderer.getMainCamera();
-        int camLocation = GL20.glGetUniformLocation(program, "fogxyCamPos");
+        int camLocation = uniforms.camPos;
         if (camLocation != -1 && camera != null) {
             GL20.glUniform3f(camLocation, (float) camera.getPosition().x, (float) camera.getPosition().y,
                     (float) camera.getPosition().z);
         }
 
-        int startLocation = GL20.glGetUniformLocation(program, "fogxyFogStart");
+        int startLocation = uniforms.fogStart;
         if (startLocation != -1) {
             GL20.glUniform1f(startLocation, FogxyConfig.CONFIG.fogStart);
         }
-        int endLocation = GL20.glGetUniformLocation(program, "fogxyFogEnd");
+        int endLocation = uniforms.fogEnd;
         if (endLocation != -1) {
             GL20.glUniform1f(endLocation, FogxyConfig.CONFIG.fogEnd);
         }
-        int gradientLocation = GL20.glGetUniformLocation(program, "fogxyDebugGradient");
+        int gradientLocation = uniforms.debugGradient;
         if (gradientLocation != -1) {
             GL20.glUniform1f(gradientLocation, FogxyConfig.CONFIG.debugGradient ? 1.0f : 0.0f);
         }
-        int edgesLocation = GL20.glGetUniformLocation(program, "fogxyDebugEdges");
+        int edgesLocation = uniforms.debugEdges;
         if (edgesLocation != -1) {
             GL20.glUniform1f(edgesLocation, FogxyConfig.CONFIG.debugEdges ? 1.0f : 0.0f);
         }
-        int fillLocation = GL20.glGetUniformLocation(program, "fogxyFill");
+        int fillLocation = uniforms.fill;
         if (fillLocation != -1) {
             GL20.glUniform1f(fillLocation, FogxyConfig.CONFIG.holeFill ? 1.0f : 0.0f);
         }
-        int fillTopLocation = GL20.glGetUniformLocation(program, "fogxyFillTop");
+        int fillTopLocation = uniforms.fillTop;
         if (fillTopLocation != -1) {
             GL20.glUniform1f(fillTopLocation, FogxyConfig.CONFIG.fillTop);
         }
-        int skyFogLocation = GL20.glGetUniformLocation(program, "fogxySkyFog");
+        int skyFogLocation = uniforms.skyFog;
         if (skyFogLocation != -1) {
             GL20.glUniform1f(skyFogLocation, FogxyConfig.CONFIG.skyFog ? 1.0f : 0.0f);
         }
@@ -271,7 +538,7 @@ public final class FogFrontier {
                 float[] sunrise = level.effects().getSunriseColor(timeOfDay, partial);
                 float sunAngle = level.getSunAngle(partial);
                 //?}
-                int tintLocation = GL20.glGetUniformLocation(program, "fogxySunTint");
+                int tintLocation = uniforms.sunTint;
                 if (tintLocation != -1) {
                     GL20.glUniform4f(tintLocation,
                             sunrise == null ? 0.0f : sunrise[0],
@@ -279,7 +546,7 @@ public final class FogFrontier {
                             sunrise == null ? 0.0f : sunrise[2],
                             sunrise == null ? 0.0f : sunrise[3]);
                 }
-                int sunDirLocation = GL20.glGetUniformLocation(program, "fogxySunDir");
+                int sunDirLocation = uniforms.sunDir;
                 if (sunDirLocation != -1) {
                     float sunSide = net.minecraft.util.Mth.sin(sunAngle) > 0.0f ? -1.0f : 1.0f;
                     GL20.glUniform3f(sunDirLocation, sunSide, 0.0f, 0.0f);
@@ -350,7 +617,10 @@ public final class FogFrontier {
     }
 
     private static void uploadHoles() {
-        int size = mask.grid;
+        uploadHoles(holeTextureId, mask.holeMask, mask.grid);
+    }
+
+    private static void uploadHoles(int textureId, byte[] data, int size) {
         if (holeBuffer == null || holeBuffer.capacity() < size * size * 4) {
             if (holeBuffer != null) {
                 MemoryUtil.memFree(holeBuffer);
@@ -358,10 +628,11 @@ public final class FogFrontier {
             holeBuffer = MemoryUtil.memAlloc(size * size * 4);
         }
         holeBuffer.clear();
-        holeBuffer.put(mask.holeMask, 0, size * size * 4);
+        holeBuffer.put(data, 0, size * size * 4);
         holeBuffer.flip();
 
         beginUpload();
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, textureId);
         GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL30.GL_RGBA8, size, size, 0,
                 GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, holeBuffer);
         endUpload();
@@ -369,6 +640,48 @@ public final class FogFrontier {
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_LINEAR);
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL12.GL_CLAMP_TO_EDGE);
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL12.GL_CLAMP_TO_EDGE);
+    }
+
+    // Freezes the currently displayed mask so a new mask can tween from it without a jump.
+    private static Holes blendHoles(Mask target, Holes previous, float progress) {
+        int size = target.grid;
+        int length = size * size * 4;
+        byte[] blended = new byte[length];
+        if (previous.grid == size && previous.originX == target.originX && previous.originZ == target.originZ) {
+            for (int i = 0; i < length; i++) {
+                int pv = previous.data[i] & 0xFF;
+                int cv = target.holeMask[i] & 0xFF;
+                blended[i] = (byte) Math.round(pv + (cv - pv) * progress);
+            }
+            return new Holes(blended, size, target.originX, target.originZ);
+        }
+        for (int z = 0; z < size; z++) {
+            double worldZ = target.originZ + (z + 0.5) * CELL;
+            for (int x = 0; x < size; x++) {
+                double worldX = target.originX + (x + 0.5) * CELL;
+                int dst = (z * size + x) * 4;
+                int src = previousIndex(previous, worldX, worldZ);
+                for (int channel = 0; channel < 4; channel++) {
+                    int cv = target.holeMask[dst + channel] & 0xFF;
+                    if (src < 0) {
+                        blended[dst + channel] = (byte) cv;
+                    } else {
+                        int pv = previous.data[src + channel] & 0xFF;
+                        blended[dst + channel] = (byte) Math.round(pv + (cv - pv) * progress);
+                    }
+                }
+            }
+        }
+        return new Holes(blended, size, target.originX, target.originZ);
+    }
+
+    private static int previousIndex(Holes previous, double worldX, double worldZ) {
+        int x = (int) Math.floor((worldX - previous.originX) / CELL);
+        int z = (int) Math.floor((worldZ - previous.originZ) / CELL);
+        if (x < 0 || x >= previous.grid || z < 0 || z >= previous.grid) {
+            return -1;
+        }
+        return (z * previous.grid + x) * 4;
     }
 
     private static float[] march(Mask mask, float[] field, double cameraX, double cameraZ, double slope) {
@@ -537,6 +850,7 @@ public final class FogFrontier {
         } catch (Throwable t) {
             return null;
         }
+        checkDeadline(deadline);
 
         // Flood open void from the border; unreachable cells are enclosed missing chunks.
         byte[] reachable = new byte[cells];
@@ -549,6 +863,11 @@ public final class FogFrontier {
                 enclosed++;
             }
         }
+        checkDeadline(deadline);
+
+        // Close C-shaped bays where terrain wraps around a gap open to the border.
+        byte[] bay = fillConcaveGaps(any, grid, deadline);
+        checkDeadline(deadline);
 
         byte[] hole = new byte[cells];
         int holes = 0;
@@ -558,6 +877,7 @@ public final class FogFrontier {
                 holes++;
             }
         }
+        checkDeadline(deadline);
 
         // Flood non-fine cells from the border so void fill only paints inland holes, not the outer edge.
         byte[] outer = new byte[cells];
@@ -571,12 +891,20 @@ public final class FogFrontier {
             }
         }
         dilate(inner, grid, 1);
+        byte[] fill = inner.clone();
+        for (int i = 0; i < cells; i++) {
+            if (bay[i] != 0) {
+                fill[i] = 1;
+            }
+        }
+        checkDeadline(deadline);
 
         // March undilated holes so fog ends where coarse patches start.
         byte[] edgeFlag = hole.clone();
         int fadeCells = Math.max(1, (int) Math.ceil(FogxyConfig.CONFIG.holeFade / (double) CELL));
         int reachCells = (int) Math.ceil(FogxyConfig.CONFIG.holeReach / (double) CELL);
         dilate(hole, grid, reachCells);
+        checkDeadline(deadline);
 
         // Cancel coverage over detailed terrain past the reach so fade doesn't bridge across rings.
         byte[] blocked = new byte[cells];
@@ -585,6 +913,7 @@ public final class FogFrontier {
         }
         int[] block = new int[cells];
         boxBlur(blocked, block, grid, fadeCells);
+        checkDeadline(deadline);
 
         // Drive coverage by distance; blurring a binary mask dilutes small holes below the shader gate.
         int[] distance = distanceToBlock(edgeFlag, grid);
@@ -603,6 +932,7 @@ public final class FogFrontier {
             }
             holeCoverage[i] = (byte) Math.min(255, Math.max(0, coverage));
         }
+        checkDeadline(deadline);
 
         // Distance to the fog block in cells so shaders anchor the fade to the border, not the camera.
         int[] borderDistance = distanceToBlock(hole, grid);
@@ -612,15 +942,17 @@ public final class FogFrontier {
                 borderDistance[i] = 0;
             }
         }
-        // Pack distance in quarter-cells (8 m) to avoid 32 m stepping; alpha marks inland holes.
+        checkDeadline(deadline);
+        // Pack distance in quarter-cells (8 m) to avoid 32 m stepping; alpha marks holes and bays to fill.
         byte[] holeMask = new byte[cells * 4];
         for (int i = 0; i < cells; i++) {
             holeMask[i * 4] = holeCoverage[i];
             holeMask[i * 4 + 1] = (byte) Math.min(255, borderDistance[i] / 25);
             holeMask[i * 4 + 2] = edgeFlag[i] != 0 ? (byte) 255 : 0;
-            holeMask[i * 4 + 3] = inner[i] != 0 ? (byte) 255 : 0;
+            holeMask[i * 4 + 3] = fill[i] != 0 ? (byte) 255 : 0;
         }
 
+        checkDeadline(deadline);
         if (BUILDS++ % 5 == 0) {
             int fineCount = 0;
             int anyCount = 0;
@@ -640,6 +972,72 @@ public final class FogFrontier {
 
         return new Mask(blur(fine, grid), blur(edgeFlag, grid), holeMask, grid, originX, originZ,
                 halfCells * CELL);
+    }
+
+    private static void checkDeadline(long deadline) {
+        if (System.nanoTime() > deadline) {
+            throw new Abort();
+        }
+    }
+
+    // Morphological closing bridges concavities and gaps whose mouth is at most twice the close radius.
+    private static byte[] fillConcaveGaps(byte[] any, int grid, long deadline) {
+        int blocks = FogxyConfig.CONFIG.holeReach + FogxyConfig.CONFIG.holeFade;
+        int radius = Math.max(4, Math.min(10, (int) Math.ceil(blocks / (double) CELL)));
+        byte[] closed = any.clone();
+        checkDeadline(deadline);
+        dilate(closed, grid, radius, deadline);
+        checkDeadline(deadline);
+        erode(closed, grid, radius, deadline);
+        checkDeadline(deadline);
+        byte[] bay = new byte[grid * grid];
+        for (int i = 0; i < bay.length; i++) {
+            if (closed[i] != 0 && any[i] == 0) {
+                bay[i] = 1;
+            }
+        }
+        return bay;
+    }
+
+    private static void erode(byte[] cells, int grid, int radius, long deadline) {
+        if (radius <= 0) {
+            return;
+        }
+        byte[] tmp = new byte[grid * grid];
+        for (int z = 0; z < grid; z++) {
+            if ((z & 15) == 0) {
+                checkDeadline(deadline);
+            }
+            int row = z * grid;
+            for (int x = 0; x < grid; x++) {
+                byte value = 1;
+                for (int j = -radius; j <= radius; j++) {
+                    int xx = x + j;
+                    if (xx < 0 || xx >= grid || cells[row + xx] == 0) {
+                        value = 0;
+                        break;
+                    }
+                }
+                tmp[row + x] = value;
+            }
+        }
+        for (int z = 0; z < grid; z++) {
+            if ((z & 15) == 0) {
+                checkDeadline(deadline);
+            }
+            int row = z * grid;
+            for (int x = 0; x < grid; x++) {
+                byte value = 1;
+                for (int j = -radius; j <= radius; j++) {
+                    int zz = z + j;
+                    if (zz < 0 || zz >= grid || tmp[zz * grid + x] == 0) {
+                        value = 0;
+                        break;
+                    }
+                }
+                cells[row + x] = value;
+            }
+        }
     }
 
     private static void floodFromBorder(byte[] wall, byte[] reachable, int[] stack, int grid) {
@@ -766,11 +1164,18 @@ public final class FogFrontier {
     }
 
     private static void dilate(byte[] cells, int grid, int radius) {
+        dilate(cells, grid, radius, 0L);
+    }
+
+    private static void dilate(byte[] cells, int grid, int radius, long deadline) {
         if (radius <= 0) {
             return;
         }
         byte[] tmp = new byte[grid * grid];
         for (int z = 0; z < grid; z++) {
+            if (deadline != 0L && (z & 15) == 0) {
+                checkDeadline(deadline);
+            }
             int row = z * grid;
             for (int x = 0; x < grid; x++) {
                 byte value = 0;
@@ -784,6 +1189,9 @@ public final class FogFrontier {
             }
         }
         for (int z = 0; z < grid; z++) {
+            if (deadline != 0L && (z & 15) == 0) {
+                checkDeadline(deadline);
+            }
             int row = z * grid;
             for (int x = 0; x < grid; x++) {
                 byte value = 0;
@@ -890,6 +1298,72 @@ public final class FogFrontier {
             this.originX = originX;
             this.originZ = originZ;
             this.radius = radius;
+        }
+    }
+
+    private static final class Uniforms {
+        final int frontier;
+        final int fogColor;
+        final int active;
+        final int improved;
+        final int skyTex;
+        final int skyScale;
+        final int holeMask;
+        final int prevHoleMask;
+        final int holeOrigin;
+        final int holeSpan;
+        final int prevHoleOrigin;
+        final int prevHoleSpan;
+        final int tween;
+        final int camPos;
+        final int fogStart;
+        final int fogEnd;
+        final int debugGradient;
+        final int debugEdges;
+        final int fill;
+        final int fillTop;
+        final int skyFog;
+        final int sunTint;
+        final int sunDir;
+
+        Uniforms(int program) {
+            frontier = GL20.glGetUniformLocation(program, "fogxyFrontier");
+            fogColor = GL20.glGetUniformLocation(program, "fogxyFogColor");
+            active = GL20.glGetUniformLocation(program, "fogxyActive");
+            improved = GL20.glGetUniformLocation(program, "fogxyImprovedFog");
+            skyTex = GL20.glGetUniformLocation(program, "fogxySkyTex");
+            skyScale = GL20.glGetUniformLocation(program, "fogxySkyScale");
+            holeMask = GL20.glGetUniformLocation(program, "fogxyHoleMask");
+            prevHoleMask = GL20.glGetUniformLocation(program, "fogxyPrevHoleMask");
+            holeOrigin = GL20.glGetUniformLocation(program, "fogxyHoleOrigin");
+            holeSpan = GL20.glGetUniformLocation(program, "fogxyHoleSpan");
+            prevHoleOrigin = GL20.glGetUniformLocation(program, "fogxyPrevHoleOrigin");
+            prevHoleSpan = GL20.glGetUniformLocation(program, "fogxyPrevHoleSpan");
+            tween = GL20.glGetUniformLocation(program, "fogxyTween");
+            camPos = GL20.glGetUniformLocation(program, "fogxyCamPos");
+            fogStart = GL20.glGetUniformLocation(program, "fogxyFogStart");
+            fogEnd = GL20.glGetUniformLocation(program, "fogxyFogEnd");
+            debugGradient = GL20.glGetUniformLocation(program, "fogxyDebugGradient");
+            debugEdges = GL20.glGetUniformLocation(program, "fogxyDebugEdges");
+            fill = GL20.glGetUniformLocation(program, "fogxyFill");
+            fillTop = GL20.glGetUniformLocation(program, "fogxyFillTop");
+            skyFog = GL20.glGetUniformLocation(program, "fogxySkyFog");
+            sunTint = GL20.glGetUniformLocation(program, "fogxySunTint");
+            sunDir = GL20.glGetUniformLocation(program, "fogxySunDir");
+        }
+    }
+
+    private static final class Holes {
+        final byte[] data;
+        final int grid;
+        final double originX;
+        final double originZ;
+
+        Holes(byte[] data, int grid, double originX, double originZ) {
+            this.data = data;
+            this.grid = grid;
+            this.originX = originX;
+            this.originZ = originZ;
         }
     }
 

@@ -44,44 +44,101 @@ public final class FogxyShaderPatcher {
                     + "\n    return vec4(c, a);"
                     + "\n}";
 
+    static final String SKY_SAMPLE =
+            "\nvec3 fogxySampleSky() {"
+                    + "\n    vec2 fogxySkyUv = clamp(gl_FragCoord.xy * fogxySkyScale, vec2(0.0), vec2(1.0));"
+                    + "\n    return texture(fogxySkyTex, fogxySkyUv).rgb;"
+                    + "\n}";
+
+    static final String HOLE_MASK_HELPERS =
+            "\nvec2 fogxyHoleSampleFog(vec4 s, float dist) {"
+                    + "\n    float border = s.g * 255.0 * 8.0;"
+                    + "\n    float edge = smoothstep(fogxyFogStart, fogxyFogEnd, dist / (dist + border + 1.0));"
+                    + "\n    float coverage = smoothstep(0.35, 0.65, s.r);"
+                    + "\n    return vec2(edge, coverage);"
+                    + "\n}"
+                    + "\nvec2 fogxyHoleFog(vec2 world, float dist) {"
+                    + "\n    vec2 current = vec2(0.0);"
+                    + "\n    vec2 uv = (world - fogxyHoleOrigin) / fogxyHoleSpan;"
+                    + "\n    if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {"
+                    + "\n        current = fogxyHoleSampleFog(texture(fogxyHoleMask, uv), dist);"
+                    + "\n    }"
+                    + "\n    if (fogxyTween >= 1.0) {"
+                    + "\n        return current;"
+                    + "\n    }"
+                    + "\n    vec2 previous = vec2(0.0);"
+                    + "\n    vec2 prevUv = (world - fogxyPrevHoleOrigin) / fogxyPrevHoleSpan;"
+                    + "\n    if (prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0) {"
+                    + "\n        previous = fogxyHoleSampleFog(texture(fogxyPrevHoleMask, prevUv), dist);"
+                    + "\n    }"
+                    + "\n    return mix(previous, current, fogxyTween);"
+                    + "\n}"
+                    + "\nfloat fogxyFillAlpha(vec2 world) {"
+                    + "\n    float current = 0.0;"
+                    + "\n    vec2 uv = (world - fogxyHoleOrigin) / fogxyHoleSpan;"
+                    + "\n    if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {"
+                    + "\n        current = texture(fogxyHoleMask, uv).a;"
+                    + "\n    }"
+                    + "\n    if (fogxyTween >= 1.0) {"
+                    + "\n        return current;"
+                    + "\n    }"
+                    + "\n    float previous = 0.0;"
+                    + "\n    vec2 prevUv = (world - fogxyPrevHoleOrigin) / fogxyPrevHoleSpan;"
+                    + "\n    if (prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0) {"
+                    + "\n        previous = texture(fogxyPrevHoleMask, prevUv).a;"
+                    + "\n    }"
+                    + "\n    return mix(previous, current, fogxyTween);"
+                    + "\n}"
+                    + "\nvec3 fogxyFogTarget(vec3 base, float background) {"
+                    + "\n    float weight = clamp(background, 0.0, 1.0);"
+                    + "\n    if (fogxyImprovedFog > 0.5 && weight > 0.0) {"
+                    + "\n        return mix(base, fogxySampleSky(), weight);"
+                    + "\n    }"
+                    + "\n    return base;"
+                    + "\n}";
+
     private static final String UNIFORMS =
             "\nuniform float fogxyActive;"
                     + "\nuniform sampler2D fogxyFrontier;"
                     + "\nuniform float fogxyFogStart;"
                     + "\nuniform float fogxyFogEnd;"
                     + "\nuniform sampler2D fogxyHoleMask;"
+                    + "\nuniform sampler2D fogxyPrevHoleMask;"
                     + "\nuniform vec2 fogxyHoleOrigin;"
+                    + "\nuniform vec2 fogxyPrevHoleOrigin;"
                     + "\nuniform float fogxyHoleSpan;"
+                    + "\nuniform float fogxyPrevHoleSpan;"
+                    + "\nuniform float fogxyTween;"
                     + "\nuniform vec3 fogxyCamPos;"
                     + "\nuniform float fogxyDebugGradient;"
                     + "\nuniform float fogxyDebugEdges;"
                     + "\nuniform float fogxyFill;"
                     + "\nuniform float fogxyFillTop;"
                     + "\nuniform float fogxySkyFog;"
+                    + "\nuniform float fogxyImprovedFog;"
+                    + "\nuniform sampler2D fogxySkyTex;"
+                    + "\nuniform vec2 fogxySkyScale;"
                     + "\nuniform vec4 fogxySunTint;"
                     + "\nuniform vec3 fogxySunDir;"
+                    + SKY_SAMPLE
+                    + HOLE_MASK_HELPERS
                     + DEBUG_MARK;
 
     private static final String MODERN_UNIFORMS = UNIFORMS
             + "\nuniform vec4 fogxyFogColor;"
             + "\n"
-            + "\nvec3 fogxyFog(vec3 point, float dist) {"
+            + "\nvec4 fogxyFog(vec3 point, float dist) {"
             + "\n    if (fogxyActive < 0.5) {"
-            + "\n        return vec3(0.0);"
+            + "\n        return vec4(0.0);"
             + "\n    }"
             + "\n    float u = atan(point.z, point.x) * 0.159154943;"
             + "\n    float fogxyLoop = max(32.0, texture(fogxyFrontier, vec2(u, 0.25)).r);"
             + "\n    float fogxyPatch = max(32.0, texture(fogxyFrontier, vec2(u, 0.75)).r);"
-            + "\n    float fogxyLerp = 0.0;"
             + "\n    vec3 world = fogxyCamPos + point;"
-            + "\n    vec2 huv = (world.xz - fogxyHoleOrigin) / fogxyHoleSpan;"
-            + "\n    if (huv.x >= 0.0 && huv.x <= 1.0 && huv.y >= 0.0 && huv.y <= 1.0) {"
-            + "\n        vec4 s = texture(fogxyHoleMask, huv);"
-            + "\n        float border = s.g * 255.0 * 8.0;"
-            + "\n        fogxyLerp = smoothstep(fogxyFogStart, fogxyFogEnd, dist / (dist + border + 1.0));"
-            + "\n        fogxyLerp = max(fogxyLerp, smoothstep(0.35, 0.65, s.r));"
-            + "\n    }"
-            + "\n    return vec3(fogxyLoop, fogxyLerp, fogxyPatch);"
+            + "\n    vec2 maskFog = fogxyHoleFog(world.xz, dist);"
+            + "\n    float fogxyLerp = max(maskFog.x, maskFog.y);"
+            + "\n    float fogxyBackground = smoothstep(0.9, 1.0, maskFog.x);"
+            + "\n    return vec4(fogxyLoop, fogxyLerp, fogxyPatch, fogxyBackground);"
             + "\n}";
 
     private FogxyShaderPatcher() {
@@ -135,10 +192,7 @@ public final class FogxyShaderPatcher {
     private static String patchLegacy(String source) {
         String patched = source.replace(LEGACY_UNIFORM_ANCHOR, LEGACY_UNIFORM_ANCHOR + UNIFORMS);
         patched = patched.replace(LEGACY_LERP_ANCHOR, LEGACY_LERP_ANCHOR + legacyFrontierBlock());
-        patched = patched.replace(LEGACY_HOST_MIX, "if (fogxyDebugGradient < 0.5) "
-                + LEGACY_HOST_MIX.replace("fogColor.rgb",
-                "(fogxyActive > 0.5 && fogxySkyFog > 0.5 ? fogxySkyColour : fogColor.rgb)")
-                + edgeMark(8));
+        patched = patched.replace(LEGACY_HOST_MIX, legacyHostMix());
         patched = patched.replace(DISCARD_ANCHOR, voidFill(true, false));
         return patched;
     }
@@ -151,15 +205,9 @@ public final class FogxyShaderPatcher {
             patched = patched.substring(0, guardEnd) + modernStandaloneFog() + patched.substring(guardEnd);
         }
         if (patched.contains(MODERN_HOST_MIX)) {
-            patched = patched.replace(MODERN_HOST_MIX, "if (fogxyDebugGradient < 0.5) "
-                    + MODERN_HOST_MIX.replace("fogColour.rgb",
-                    "(fogxyActive > 0.5 && fogxySkyFog > 0.5 ? fogxySkyColour : fogColour.rgb)")
-                    + edgeMark(8));
+            patched = patched.replace(MODERN_HOST_MIX, modernHostMix(true));
         } else if (patched.contains(MODERN_VEC3_HOST_MIX)) {
-            patched = patched.replace(MODERN_VEC3_HOST_MIX, "if (fogxyDebugGradient < 0.5) "
-                    + MODERN_VEC3_HOST_MIX.replace("fogColour",
-                    "(fogxyActive > 0.5 && fogxySkyFog > 0.5 ? fogxySkyColour : fogColour)")
-                    + edgeMark(8));
+            patched = patched.replace(MODERN_VEC3_HOST_MIX, modernHostMix(false));
         }
         String fill = voidFill(false, hasDepthUtils);
         if (patched.contains(DISCARD_ANCHOR)) {
@@ -168,6 +216,28 @@ public final class FogxyShaderPatcher {
             patched = patched.replace(DISCARD_ANCHOR_NO_F, fill);
         }
         return patched;
+    }
+
+    private static String legacyHostMix() {
+        return "if (fogxyDebugGradient < 0.5) {\n"
+                + "            vec3 fogxyBase = (fogxyActive > 0.5 && fogxySkyFog > 0.5 ? fogxySkyColour : fogColor.rgb);\n"
+                + "            vec3 fogxyTarget = fogxyFogTarget(fogxyBase, fogxyBackground);\n"
+                + "            colour.rgb = mix(colour.rgb, fogxyTarget, clamp(fogLerp * fogIntensity, 0.0, 1.0));\n"
+                + "        }" + edgeMark(8);
+    }
+
+    private static String modernHostMix(boolean alpha) {
+        String base = alpha ? "fogColour.rgb" : "fogColour";
+        String mix = alpha
+                ? "colour.rgb = mix(colour.rgb, fogxyTarget, fogLerp * fogColour.a);"
+                : "colour.rgb = mix(colour.rgb, fogxyTarget, fogLerp);";
+        return "if (fogxyDebugGradient < 0.5) {\n"
+                + "            vec3 fogxyBase = (fogxyActive > 0.5 && fogxySkyFog > 0.5 ? fogxySkyColour : " + base + ");\n"
+                + "            float fogxyBg = fogxyActive > 0.5\n"
+                + "                    ? smoothstep(0.9, 1.0, clamp(fogLerp, 0.0, 1.0)) : 0.0;\n"
+                + "            vec3 fogxyTarget = fogxyFogTarget(fogxyBase, fogxyBg);\n"
+                + "            " + mix + "\n"
+                + "        }" + edgeMark(8);
     }
 
     private static String skyColour(String base, String dir, int indent) {
@@ -192,34 +262,32 @@ public final class FogxyShaderPatcher {
     private static String modernStandaloneFog() {
         return skyColour("fogxyFogColor", "point.xyz", 4)
                 + "    if (fogxyActive > 0.5) {\n"
-                + "        vec3 fogxy = fogxyFog(point, length(point.xyz));\n"
+                + "        vec4 fogxy = fogxyFog(point, length(point.xyz));\n"
                 + "        if (fogxyDebugGradient > 0.5) {\n"
                 + "            colour.rgb = vec3(fogxy.x / 2000.0, fogxy.y, fogxy.z / 2000.0);\n"
                 + "            colour.a = 1.0;\n"
                 + "        } else {\n"
-                + "            colour.rgb = mix(colour.rgb,\n"
-                + "                (fogxySkyFog > 0.5 ? fogxySkyColour : fogxyFogColor.rgb),\n"
-                + "                clamp(fogxy.y * fogxyFogColor.a, 0.0, 1.0));\n"
+                + "            vec3 fogxyBase = fogxySkyFog > 0.5 ? fogxySkyColour : fogxyFogColor.rgb;\n"
+                + "            vec3 fogxyTarget = fogxyFogTarget(fogxyBase, fogxy.w);\n"
+                + "            colour.rgb = mix(colour.rgb, fogxyTarget, clamp(fogxy.y * fogxyFogColor.a, 0.0, 1.0));\n"
                 + "        }\n"
                 + "    }\n";
     }
 
     private static String legacyFrontierBlock() {
         return "\n" + skyColour("fogColor", "point.xyz", 8)
+                + "        float fogxyBackground = 0.0;\n"
                 + "        if (fogxyActive > 0.5) {\n"
                 + "            float fogxyU = atan(point.z, point.x) * 0.159154943;\n"
                 + "            float fogxyLoop = max(32.0, texture(fogxyFrontier, vec2(fogxyU, 0.25)).r);\n"
                 + "            float fogxyPatch = max(32.0, texture(fogxyFrontier, vec2(fogxyU, 0.75)).r);\n"
-                + "            float fogxyLerp = 0.0;\n"
                 + "            vec3 fogxyWorld = fogxyCamPos + point;\n"
-                + "            vec2 fogxyHuv = (fogxyWorld.xz - fogxyHoleOrigin) / fogxyHoleSpan;\n"
-                + "            if (fogxyHuv.x >= 0.0 && fogxyHuv.x <= 1.0 && fogxyHuv.y >= 0.0 && fogxyHuv.y <= 1.0) {\n"
-                + "                vec4 fogxySample = texture(fogxyHoleMask, fogxyHuv);\n"
-                + "                float fogxyBorder = fogxySample.g * 255.0 * 8.0;\n"
-                + "                float fogxyFrac = dist / (dist + fogxyBorder + 1.0);\n"
-                + "                fogxyLerp = smoothstep(fogxyFogStart, fogxyFogEnd, fogxyFrac);\n"
-                + "                fogxyLerp = max(fogxyLerp, smoothstep(0.35, 0.65, fogxySample.r));\n"
-                + "            }\n"
+                + "            vec2 fogxyMaskFog = fogxyHoleFog(fogxyWorld.xz, dist);\n"
+                + "            float fogxyEdge = fogxyMaskFog.x;\n"
+                + "            float fogxyCoverage = fogxyMaskFog.y;\n"
+                + "            float fogxyLerp = max(fogxyEdge, fogxyCoverage);\n"
+                + "            fogxyBackground = max(smoothstep(0.9, 1.0, fogxyEdge),\n"
+                + "                    smoothstep(0.9, 1.0, clamp(fogLerp, 0.0, 1.0)));\n"
                 + "            if (fogxyDebugGradient > 0.5) {\n"
                 + "                colour.rgb = vec3(fogxyLoop / 2000.0, fogxyLerp, fogxyPatch / 2000.0);\n"
                 + "                colour.a = 1.0;\n"
@@ -251,7 +319,7 @@ public final class FogxyShaderPatcher {
                 + (legacy ? "#ifdef USE_ENV_FOG\n" : "")
                 + "        if (" + gate + ") {\n"
                 + "            vec3 fogxyRay = normalize(rev3d(vec3(UV.xy, 0.5)));\n"
-                + "            float fogxyLo = 32.0;\n"
+                + "            float fogxyLo = 16.0;\n"
                 + "            float fogxyHi = 1.0e9;\n"
                 + "            if (fogxyRay.y > 1.0e-4) {\n"
                 + "                fogxyHi = (fogxyFillTop - fogxyCamPos.y) / fogxyRay.y;\n"
@@ -264,18 +332,54 @@ public final class FogxyShaderPatcher {
                 + "            vec2 fogxyExit = max((fogxyHoleOrigin - fogxyCamPos.xz) * fogxyInv,\n"
                 + "                    (fogxyHoleOrigin + fogxyHoleSpan - fogxyCamPos.xz) * fogxyInv);\n"
                 + "            fogxyHi = min(fogxyHi, min(fogxyExit.x, fogxyExit.y));\n"
-                + "            for (float fogxyT = fogxyLo; fogxyT <= fogxyHi; fogxyT += 48.0) {\n"
-                + "                vec2 fogxyHuv = (fogxyCamPos.xz + fogxyRay.xz * fogxyT - fogxyHoleOrigin) / fogxyHoleSpan;\n"
-                + "                if (fogxyHuv.x < 0.0 || fogxyHuv.x > 1.0 || fogxyHuv.y < 0.0 || fogxyHuv.y > 1.0) {\n"
+                + "            vec2 fogxyDir = fogxyRay.xz;\n"
+                + "            float fogxyGrid = float(textureSize(fogxyHoleMask, 0).x);\n"
+                + "            float fogxyCell = fogxyHoleSpan / fogxyGrid;\n"
+                + "            float fogxyT = fogxyLo;\n"
+                + "            vec2 fogxyStart = fogxyCamPos.xz + fogxyDir * fogxyT;\n"
+                + "            int fogxyCellX = int(floor((fogxyStart.x - fogxyHoleOrigin.x) / fogxyCell));\n"
+                + "            int fogxyCellZ = int(floor((fogxyStart.y - fogxyHoleOrigin.y) / fogxyCell));\n"
+                + "            int fogxyStepX = fogxyDir.x > 1.0e-5 ? 1 : (fogxyDir.x < -1.0e-5 ? -1 : 0);\n"
+                + "            int fogxyStepZ = fogxyDir.y > 1.0e-5 ? 1 : (fogxyDir.y < -1.0e-5 ? -1 : 0);\n"
+                + "            float fogxyDeltaX = fogxyStepX == 0 ? 1.0e9 : abs(fogxyCell / fogxyDir.x);\n"
+                + "            float fogxyDeltaZ = fogxyStepZ == 0 ? 1.0e9 : abs(fogxyCell / fogxyDir.y);\n"
+                + "            float fogxyMaxX = 1.0e9;\n"
+                + "            float fogxyMaxZ = 1.0e9;\n"
+                + "            if (fogxyStepX > 0) {\n"
+                + "                fogxyMaxX = fogxyT + (fogxyHoleOrigin.x + float(fogxyCellX + 1) * fogxyCell - fogxyStart.x) / fogxyDir.x;\n"
+                + "            } else if (fogxyStepX < 0) {\n"
+                + "                fogxyMaxX = fogxyT + (fogxyHoleOrigin.x + float(fogxyCellX) * fogxyCell - fogxyStart.x) / fogxyDir.x;\n"
+                + "            }\n"
+                + "            if (fogxyStepZ > 0) {\n"
+                + "                fogxyMaxZ = fogxyT + (fogxyHoleOrigin.y + float(fogxyCellZ + 1) * fogxyCell - fogxyStart.y) / fogxyDir.y;\n"
+                + "            } else if (fogxyStepZ < 0) {\n"
+                + "                fogxyMaxZ = fogxyT + (fogxyHoleOrigin.y + float(fogxyCellZ) * fogxyCell - fogxyStart.y) / fogxyDir.y;\n"
+                + "            }\n"
+                + "            for (int fogxyStep = 0; fogxyStep < 4096; fogxyStep++) {\n"
+                + "                if (fogxyT > fogxyHi || float(fogxyCellX) < 0.0 || float(fogxyCellX) >= fogxyGrid\n"
+                + "                        || float(fogxyCellZ) < 0.0 || float(fogxyCellZ) >= fogxyGrid) {\n"
                 + "                    break;\n"
                 + "                }\n"
-                + "                if (texture(fogxyHoleMask, fogxyHuv).a > 0.5) {\n"
+                + "                vec2 fogxyCellPos = fogxyHoleOrigin + (vec2(float(fogxyCellX), float(fogxyCellZ)) + 0.5) * fogxyCell;\n"
+                + "                if (fogxyFillAlpha(fogxyCellPos) > 0.5) {\n"
                 + "                    vec3 fogxyPos = fogxyRay * fogxyT;\n"
                 + "                    float fogxyFillDepth = projDepth(fogxyPos);\n"
                 + clamp
                 + "                    gl_FragDepth = gl_DepthRange.diff * fogxyFillDepth + gl_DepthRange.near;\n"
                 + fillColour
                 + "                    return;\n"
+                + "                }\n"
+                + "                if (min(fogxyMaxX, fogxyMaxZ) > fogxyHi) {\n"
+                + "                    break;\n"
+                + "                }\n"
+                + "                if (fogxyMaxX < fogxyMaxZ) {\n"
+                + "                    fogxyT = fogxyMaxX;\n"
+                + "                    fogxyMaxX += fogxyDeltaX;\n"
+                + "                    fogxyCellX += fogxyStepX;\n"
+                + "                } else {\n"
+                + "                    fogxyT = fogxyMaxZ;\n"
+                + "                    fogxyMaxZ += fogxyDeltaZ;\n"
+                + "                    fogxyCellZ += fogxyStepZ;\n"
                 + "                }\n"
                 + "            }\n"
                 + "        }\n"
